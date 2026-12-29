@@ -549,7 +549,7 @@ namespace TwinDesk.FullKvm
                         // 4. Wait up to 3s for desktop to switch from Winlogon to Default
                         DateTime deadline = DateTime.UtcNow.AddMilliseconds(3000);
                         bool unlocked = false;
-                        while (!stopping && DateTime.UtcNow < deadline)
+                        while (!done && DateTime.UtcNow < deadline)
                         {
                             if (!string.Equals(desktop, "Winlogon", StringComparison.OrdinalIgnoreCase)) { unlocked = true; break; }
                             Thread.Sleep(150);

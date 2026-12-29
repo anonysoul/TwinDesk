@@ -540,15 +540,15 @@ namespace MacShare
             if (string.IsNullOrEmpty(s)) return;
             foreach (char ch in s)
             {
-                Win.INPUT[] inp = new Win.INPUT[2];
-                inp[0].type = Win.INPUT_KEYBOARD;
+                Native.INPUT[] inp = new Native.INPUT[2];
+                inp[0].type = Native.INPUT_KEYBOARD;
                 inp[0].u.ki.wScan = ch;
-                inp[0].u.ki.dwFlags = Win.KEYEVENTF_UNICODE;
-                inp[1].type = Win.INPUT_KEYBOARD;
+                inp[0].u.ki.dwFlags = Native.KEYEVENTF_UNICODE;
+                inp[1].type = Native.INPUT_KEYBOARD;
                 inp[1].u.ki.wScan = ch;
-                inp[1].u.ki.dwFlags = Win.KEYEVENTF_UNICODE | Win.KEYEVENTF_KEYUP;
-                Win.SendInput(2, inp, Marshal.SizeOf(typeof(Win.INPUT)));
-                Thread.Sleep(15);
+                inp[1].u.ki.dwFlags = Native.KEYEVENTF_UNICODE | Native.KEYEVENTF_KEYUP;
+                Native.SendInput(2, inp, Size);
+                System.Threading.Thread.Sleep(15);
             }
         }
     }

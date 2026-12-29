@@ -922,6 +922,7 @@ internal fun UnlockCard(core: Core, name: String) {
     val act = LocalContext.current as? Activity
     val p = u.pending
     LaunchedEffect(p) { if (p != null && act != null) u.prompt(act) }
+    LaunchedEffect(u.pinPromptHost) { if (u.pinPromptHost.isNotEmpty() && act != null) u.promptPin(act) }
     val s = u.state
     // Off on this phone: the computer still says whether it lets phones unlock it; then Turn on is offered here.
     if (!u.on) {

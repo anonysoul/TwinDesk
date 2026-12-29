@@ -43,6 +43,7 @@ class Unlock(core: Core) : Feature(core) {
         const val HI = "unlock.hi"; const val STATE = "unlock.state"; const val WANT = "unlock.want"; const val ASK = "unlock.ask"
         const val SIGN = "unlock.sign"; const val NO = "unlock.no"; const val DONE = "unlock.done"; const val END = "unlock.end"
         const val ENROLL = "unlock.enroll"; const val KEY = "unlock.key"; const val SAVED = "unlock.saved"; const val FORGET = "unlock.forget"
+        const val PIN = "unlock.pin"
         private const val PREFIX = "twindesk-unlock-v1"
         private const val CH = "unlock"
         private const val NOTE_ID = 31
@@ -51,7 +52,7 @@ class Unlock(core: Core) : Feature(core) {
     }
 
     // What the connected computer says (unlock.state).
-    class State(val on: Boolean, val set: Boolean, val locked: Boolean, val name: String, val key: String, val off: String)
+    class State(val on: Boolean, val set: Boolean, val locked: Boolean, val name: String, val key: String, val off: String, val mode: String = "")
     // A request waiting for this phone's owner: an unlock (nonce) or Add phone (rid), from host (the connected
     // computer, or another of its mesh through it).
     class Pending(val host: String, val id: String, val enroll: Boolean, val user: String, val nonce: String, val wrapped: String, val wrap: String, val why: String)
@@ -60,6 +61,7 @@ class Unlock(core: Core) : Feature(core) {
     private val states = java.util.concurrent.ConcurrentHashMap<String, State>() // computer id → what it said
     private val said = java.util.Collections.synchronizedSet(HashSet<String>()) // the mesh's computers told our key this session
     @Volatile var pending: Pending? = null; private set
+    @Volatile var pinPromptHost: String = ""; private set
     @Volatile var note: String = ""; private set
     private var hostId = ""
     private var hostName = ""
@@ -80,7 +82,15 @@ class Unlock(core: Core) : Feature(core) {
         return hasKey(s.key).also { keySeen = s to it }
     }
 
-    fun canUnlockHost(): Boolean = state?.let { it.locked && on && keyHere() } == true
+    fun canUnlockHost(): Boolean = state?.let { it.locked && it.on && (it.mode == "pin" || (on && keyHere())) } == true
+
+    fun savedPin(host: String = hostId): String = if (host.isEmpty()) "" else prefs.getString("pin.$host", "") ?: ""
+    fun savePin(pin: String, host: String = hostId) { if (host.isNotEmpty()) prefs.edit().putString("pin.$host", pin).apply() }
+    fun clearPin(host: String = hostId) { if (host.isNotEmpty()) prefs.edit().remove("pin.$host").apply() }
+    fun sendPin(pin: String, host: String = hostId) {
+        if (host.isEmpty() || pin.isEmpty()) return
+        send(host, JSONObject().put("t", PIN).put("pin", pin))
+    }
 
     var on: Boolean
         get() = core.store.flag("unlock", false)
@@ -130,12 +140,13 @@ class Unlock(core: Core) : Feature(core) {
         when (t) {
             STATE -> {
                 val was = states[host]
-                val s = State(m.optBoolean("on"), m.optBoolean("set"), m.optBoolean("locked"), m.optString("name").take(64), m.optString("key"), m.optString("off").take(120))
+                val s = State(m.optBoolean("on"), m.optBoolean("set"), m.optBoolean("locked"), m.optString("name").take(64), m.optString("key"), m.optString("off").take(120), m.optString("mode").take(16))
                 states[host] = s
                 // The key the computer knows is gone here (a new fingerprint): say so once.
-                if (s.set && !hasKey(s.key)) note = tr("Key lost. Add this phone again on {name}.", "name" to shown(host))
-                if (host == hostId && on && s.on && s.set && s.locked && was?.locked != true && !MainActivity.shown) notifyLocked()
-                if (host == hostId && !s.locked) dismiss()
+                if (s.mode != "pin" && s.set && !hasKey(s.key)) note = tr("Key lost. Add this phone again on {name}.", "name" to shown(host))
+                if (host == hostId && (s.mode == "pin" || on) && s.on && s.set && s.locked && was?.locked != true && !MainActivity.shown) notifyLocked()
+                if (host == hostId && !s.locked) { pinPromptHost = ""; dismiss() }
+                core.remote.pushUnlock()
                 core.changed()
             }
             ASK -> {
@@ -170,7 +181,12 @@ class Unlock(core: Core) : Feature(core) {
                 core.changed()
             }
             DONE -> {
-                note = if (m.optBoolean("ok")) tr("Unlocked {name}", "name" to shown(host)) else tr("{name} wasn’t unlocked: {why}", "name" to shown(host), "why" to tr(m.optString("why")))
+                val ok = m.optBoolean("ok")
+                note = if (ok) tr("Unlocked {name}", "name" to shown(host)) else tr("{name} wasn’t unlocked: {why}", "name" to shown(host), "why" to tr(m.optString("why")))
+                if (!ok && states[host]?.mode == "pin" && savedPin(host).isNotEmpty()) {
+                    clearPin(host)
+                    pinPromptHost = host
+                }
                 core.remote.pushUnlock()
                 core.changed()
             }
@@ -198,11 +214,51 @@ class Unlock(core: Core) : Feature(core) {
         return true
     }
 
-    // Unlock (Overview, or the mesh manager for another computer): the computer sends a nonce (unlock.ask), and the prompt follows.
+    // Unlock (Overview, Home, Remote, Viewer): PIN mode on Windows, biometric challenge on Linux.
     fun want(host: String = hostId) {
+        if (states[host]?.mode == "pin") {
+            val saved = savedPin(host)
+            if (saved.isNotEmpty()) sendPin(saved, host)
+            else { pinPromptHost = host; core.changed() }
+            return
+        }
         val k = keyFor(host)
         if (!on || k.isEmpty()) return
         send(host, JSONObject().put("t", WANT).put("key", k))
+    }
+
+    fun promptPin(act: Activity) {
+        val host = pinPromptHost
+        if (host.isEmpty()) return
+        pinPromptHost = ""
+        val d = act.resources.displayMetrics.density
+        val box = android.widget.LinearLayout(act).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding((20 * d).toInt(), (12 * d).toInt(), (20 * d).toInt(), 0)
+        }
+        val input = android.widget.EditText(act).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint = tr("PIN or password")
+            setSingleLine(true)
+        }
+        val remember = android.widget.CheckBox(act).apply {
+            text = tr("Remember PIN")
+            isChecked = true
+        }
+        box.addView(input)
+        box.addView(remember)
+        android.app.AlertDialog.Builder(act)
+            .setTitle(tr("Unlock {name}", "name" to shown(host)))
+            .setView(box)
+            .setPositiveButton(tr("Unlock")) { _, _ ->
+                val pin = input.text?.toString() ?: ""
+                if (pin.isNotEmpty()) {
+                    if (remember.isChecked) savePin(pin, host) else clearPin(host)
+                    sendPin(pin, host)
+                }
+            }
+            .setNegativeButton(tr("Cancel"), null)
+            .show()
     }
 
     fun decline() {

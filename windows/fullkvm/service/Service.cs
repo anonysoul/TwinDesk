@@ -387,6 +387,11 @@ namespace TwinDesk.FullKvm
                 t.Start();
             }
 
+            readonly object pinGate = new object();
+            readonly List<DateTime> pinFails = new List<DateTime>();
+            DateTime pinBlockedUntil = DateTime.MinValue;
+            volatile bool pinBusy;
+
             bool StartAgent()
             {
                 Win.Agent a = Win.StartAgent(Paths.Agent, desktop);
@@ -425,6 +430,7 @@ namespace TwinDesk.FullKvm
                         string cmd = c.TryGetValue("cmd", out cmdObj) ? cmdObj as string : null;
                         if (cmd == "hello") { ToClient(Hello(c)); continue; } // the client making sure we are the service (WritePipeKey)
                         if (cmd == "serviceLog") { ToClient(ServiceLog(c)); continue; } // Debug: its own log, answered here
+                        if (cmd == "unlockPin") { UnlockPin(c); continue; } // ToDesk-style PIN/password unlock on Winlogon
                         if (Unlock.Is(cmd)) { string res = svc.unlock != null ? svc.unlock.FromClient(c) : null; if (res != null) ToClient(res); continue; } // Biometric unlock (Unlock.cs)
                         if (cmd == null || !Allowed.Contains(cmd))
                         {
@@ -481,6 +487,97 @@ namespace TwinDesk.FullKvm
                 catch (FileNotFoundException) { return "{\"id\":" + id + ",\"ok\":true,\"size\":0,\"from\":0,\"data\":\"\"}"; }
                 catch (DirectoryNotFoundException) { return "{\"id\":" + id + ",\"ok\":true,\"size\":0,\"from\":0,\"data\":\"\"}"; }
                 catch (Exception e) { return "{\"id\":" + id + ",\"ok\":false,\"error\":" + Win.Json.Serialize(e.Message) + "}"; }
+            }
+
+            // ToDesk-style PIN / password unlock: injects wake + PIN + Enter through the Winlogon agent.
+            // Never logs the PIN. Rate-limited to 5 failed attempts per 15 minutes.
+            void UnlockPin(Dictionary<string, object> c)
+            {
+                object idObj, pinObj;
+                string id = c.TryGetValue("id", out idObj) ? Win.Json.Serialize(idObj) : "null";
+                string pin = c.TryGetValue("pin", out pinObj) ? pinObj as string : null;
+                if (string.IsNullOrEmpty(pin) || pin.Length > 128)
+                {
+                    ToClient("{\"id\":" + id + ",\"ok\":false,\"why\":\"Enter your PIN\"}");
+                    return;
+                }
+                lock (pinGate)
+                {
+                    if (pinBlockedUntil > DateTime.UtcNow)
+                    {
+                        ToClient("{\"id\":" + id + ",\"ok\":false,\"why\":\"Too many tries: wait 15 minutes\"}");
+                        return;
+                    }
+                    if (pinBusy)
+                    {
+                        ToClient("{\"id\":" + id + ",\"ok\":false,\"why\":\"Unlock already in progress\"}");
+                        return;
+                    }
+                    pinBusy = true;
+                }
+                Thread t = new Thread(() =>
+                {
+                    try
+                    {
+                        if (!string.Equals(desktop, "Winlogon", StringComparison.OrdinalIgnoreCase))
+                        {
+                            ToClient("{\"id\":" + id + ",\"ok\":true}");
+                            return;
+                        }
+                        Action<string> sendEv = (evJson) =>
+                        {
+                            lock (agentGate) { if (agent != null) agent.Write("{\"cmd\":\"inject\",\"ev\":" + evJson + "}"); }
+                        };
+                        // 1. Wake the display & dismiss lock-screen curtain
+                        sendEv("{\"t\":\"k.mm\",\"dx\":1,\"dy\":0}");
+                        sendEv("{\"t\":\"k.kd\",\"code\":\"Space\"}");
+                        sendEv("{\"t\":\"k.ku\",\"code\":\"Space\"}");
+                        Thread.Sleep(400);
+                        // 2. Clear any partial input
+                        sendEv("{\"t\":\"k.kd\",\"code\":\"ControlLeft\"}");
+                        sendEv("{\"t\":\"k.kd\",\"code\":\"KeyA\"}");
+                        sendEv("{\"t\":\"k.ku\",\"code\":\"KeyA\"}");
+                        sendEv("{\"t\":\"k.ku\",\"code\":\"ControlLeft\"}");
+                        sendEv("{\"t\":\"k.kd\",\"code\":\"Backspace\"}");
+                        sendEv("{\"t\":\"k.ku\",\"code\":\"Backspace\"}");
+                        Thread.Sleep(50);
+                        // 3. Type PIN / password and press Enter
+                        sendEv("{\"t\":\"k.text\",\"text\":" + Win.Json.Serialize(pin) + "}");
+                        Thread.Sleep(100);
+                        sendEv("{\"t\":\"k.kd\",\"code\":\"Enter\"}");
+                        sendEv("{\"t\":\"k.ku\",\"code\":\"Enter\"}");
+                        // 4. Wait up to 3s for desktop to switch from Winlogon to Default
+                        DateTime deadline = DateTime.UtcNow.AddMilliseconds(3000);
+                        bool unlocked = false;
+                        while (!stopping && DateTime.UtcNow < deadline)
+                        {
+                            if (!string.Equals(desktop, "Winlogon", StringComparison.OrdinalIgnoreCase)) { unlocked = true; break; }
+                            Thread.Sleep(150);
+                        }
+                        if (unlocked)
+                        {
+                            lock (pinGate) { pinFails.Clear(); pinBlockedUntil = DateTime.MinValue; }
+                            ToClient("{\"id\":" + id + ",\"ok\":true}");
+                        }
+                        else
+                        {
+                            lock (pinGate)
+                            {
+                                DateTime cutoff = DateTime.UtcNow.AddMinutes(-15);
+                                pinFails.RemoveAll(x => x < cutoff);
+                                pinFails.Add(DateTime.UtcNow);
+                                if (pinFails.Count >= 5) { pinBlockedUntil = DateTime.UtcNow.AddMinutes(15); pinFails.Clear(); }
+                            }
+                            ToClient("{\"id\":" + id + ",\"ok\":false,\"why\":\"Incorrect PIN or lock screen not ready\"}");
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        ToClient("{\"id\":" + id + ",\"ok\":false,\"why\":" + Win.Json.Serialize(e.Message) + "}");
+                    }
+                    finally { pinBusy = false; }
+                }) { IsBackground = true, Name = "td-unlock-pin" };
+                t.Start();
             }
 
             // Ctrl+Alt+Del: Windows never takes it from SendInput; SendSAS from a service it does.

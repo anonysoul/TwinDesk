@@ -39,7 +39,7 @@ const P = require('../protocol.js');
 let relayAddrs = new Set();
 try { relayAddrs = require('../relay.js').RelayHost.addrs || relayAddrs; } catch (_) { /* no relay here */ }
 
-const TYPES = ['unlock.hi', 'unlock.want', 'unlock.sign', 'unlock.no', 'unlock.key'];
+const TYPES = ['unlock.hi', 'unlock.want', 'unlock.sign', 'unlock.no', 'unlock.key', 'unlock.pin'];
 const POLL_MS = 2000;
 const ENROLL_MS = 60 * 1000;
 const str = (v, n = 200) => (typeof v === 'string' ? v.slice(0, n) : '');
@@ -49,8 +49,10 @@ function unlockHost(o) {
   const enabled = () => (o.on ? !!o.on() : true);
   const asks = () => (o.asks ? !!o.asks() : false); // Ask the phone when the lock screen opens (off: only its Unlock asks)
   const allows = (cls) => (cls === 'computer' ? (o.computers ? !!o.computers() : false) : (o.phones ? !!o.phones() : false));
+  const isPinOs = (process.platform === 'win32' || process.platform === 'linux') && o.pinMode !== false;
+  const rawSvc = () => (helper && helper.svc && helper.svc.connected ? helper.svc : null);
   // Off (the default): nothing is offered, asked or polled; the service's asks are answered no at once.
-  const svc = () => (enabled() && helper && helper.svc && helper.svc.connected ? helper.svc : null);
+  const svc = () => ((isPinOs || enabled()) && helper && helper.svc && helper.svc.connected ? helper.svc : null);
   const held = new Map(); // phone id → the key it holds for us ('' none)
   let info = { keys: [], locked: false, seat: 'none' };
   let busy = '';
@@ -123,8 +125,11 @@ function unlockHost(o) {
   // What each phone sees, sent when it changes.
   function tell(id) {
     const s = svc();
-    const k = keyOf(id);
     const near = local(id);
+    if (isPinOs && o.pinMode !== false) {
+      return sendTo(id, { t: 'unlock.state', mode: 'pin', on: !!s && near, set: true, locked: !!info.locked, name: o.name(), ...(s && !near ? { off: OFF_NET } : {}) });
+    }
+    const k = keyOf(id);
     if (!enabled()) return sendTo(id, { t: 'unlock.state', on: false, set: false, locked: false, name: o.name(), off: 'Turned off on this computer' });
     const p = peerOf(id);
     if (p && p.cls === 'computer' && mesh && !o.may(id, 'computer')) return sendTo(id, { t: 'unlock.state', on: false, set: !!k, locked: false, name: o.name(), off: 'Not accepted here as a mesh manager for Biometric unlock' });
@@ -155,7 +160,7 @@ function unlockHost(o) {
   // Asked again while a phone that may unlock is connected (the lock state isn't pushed).
   function schedule() {
     clearTimeout(timer);
-    const want = [...held.values()].some((k) => k);
+    const want = isPinOs ? held.size > 0 : [...held.values()].some((k) => k);
     if (want && svc()) timer = setTimeout(refresh, POLL_MS);
   }
 
@@ -166,6 +171,25 @@ function unlockHost(o) {
       case 'unlock.hi':
         held.set(from, U.KEY_ID.test(m.key) ? m.key : '');
         return refresh().then(() => tell(from));
+      case 'unlock.pin': {
+        const sWin = rawSvc();
+        if (!sWin) return sendTo(from, { t: 'unlock.done', ok: false, why: 'Full KVM isn’t running on this computer' });
+        if (!local(from)) return sendTo(from, { t: 'unlock.done', ok: false, why: OFF_NET });
+        const pin = typeof m.pin === 'string' ? m.pin.slice(0, 128) : '';
+        if (!pin) return sendTo(from, { t: 'unlock.done', ok: false, why: 'Enter your PIN' });
+        try {
+          const r = await sWin.request('unlockPin', { pin }, 8000);
+          if (r && r.ok) {
+            console.log('[unlock] unlocked via PIN from ' + phoneName(from));
+            sendTo(from, { t: 'unlock.done', ok: true, how: 'pin' });
+          } else {
+            sendTo(from, { t: 'unlock.done', ok: false, why: (r && r.why) || 'Incorrect PIN' });
+          }
+        } catch (e) {
+          sendTo(from, { t: 'unlock.done', ok: false, why: e.message });
+        }
+        return setTimeout(refresh, 500);
+      }
       case 'unlock.want': {
         if (!allowed(from)) return sendTo(from, { t: 'unlock.done', ok: false, why: 'Not allowed to unlock this computer' });
         if (!fits(from, str(m.key, 64))) return sendTo(from, { t: 'unlock.done', ok: false, why: 'Add it again on this computer' });

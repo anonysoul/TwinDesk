@@ -208,12 +208,69 @@ class Service {
       try { msg = JSON.parse(line); } catch (_) { continue; }
       if (!msg || typeof msg !== 'object' || Array.isArray(msg)) continue;
       if (msg.cmd === 'serviceLog') { c.sock.write(JSON.stringify(serviceLog(msg)) + '\n'); continue; } // its own log, answered here
+      if (msg.cmd === 'unlockPin') { this._unlockPin(c, msg); continue; } // PIN/password unlock via uinput
       if (Unlock.CMDS.has(msg.cmd)) { this.unlock.fromClient(c, msg).then((r) => { if (r && msg.id !== undefined && this.client === c) c.sock.write(JSON.stringify({ id: msg.id, ...r }) + '\n'); }); continue; }
       if (!ALLOWED.has(msg.cmd)) {
         if (msg.id !== undefined) c.sock.write(JSON.stringify({ id: msg.id, ok: false, error: 'not allowed through Full KVM' }) + '\n');
         continue;
       }
       c.helper.stdin.write(JSON.stringify(msg) + '\n');
+    }
+  }
+
+  // PIN / password unlock via uinput (never logs the PIN; rate-limited to 5 fails / 15 min).
+  async _unlockPin(c, msg) {
+    const reply = (obj) => { if (msg.id !== undefined && this.client === c) try { c.sock.write(JSON.stringify({ id: msg.id, ...obj }) + '\n'); } catch (_) {} };
+    const pin = typeof msg.pin === 'string' ? msg.pin.slice(0, 128) : '';
+    if (!pin) return reply({ ok: false, why: 'Enter your PIN' });
+    if (!this._pinLimit) this._pinLimit = new U.Limiter();
+    if (this._pinLimit.locked('pin')) return reply({ ok: false, why: 'Too many tries: wait 15 minutes' });
+    if (this._pinBusy) return reply({ ok: false, why: 'Unlock already in progress' });
+    this._pinBusy = true;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const sendEv = (ev) => { if (this.client === c) try { c.helper.stdin.write(JSON.stringify({ cmd: 'inject', ev }) + '\n'); } catch (_) {} };
+    const SHIFT = { '!': 'Digit1', '@': 'Digit2', '#': 'Digit3', '$': 'Digit4', '%': 'Digit5', '^': 'Digit6', '&': 'Digit7', '*': 'Digit8', '(': 'Digit9', ')': 'Digit0', '_': 'Minus', '+': 'Equal', '{': 'BracketLeft', '}': 'BracketRight', '|': 'Backslash', ':': 'Semicolon', '"': 'Quote', '<': 'Comma', '>': 'Period', '?': 'Slash', '~': 'Backquote' };
+    const PLAIN = { ' ': 'Space', '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight', '\\': 'Backslash', ';': 'Semicolon', "'": 'Quote', ',': 'Comma', '.': 'Period', '/': 'Slash', '`': 'Backquote' };
+    const keyOf = (ch) => {
+      if (ch >= '0' && ch <= '9') return ['Digit' + ch, false];
+      if (ch >= 'a' && ch <= 'z') return ['Key' + ch.toUpperCase(), false];
+      if (ch >= 'A' && ch <= 'Z') return ['Key' + ch, true];
+      if (PLAIN[ch]) return [PLAIN[ch], false];
+      if (SHIFT[ch]) return [SHIFT[ch], true];
+      return null;
+    };
+    try {
+      const s0 = await this.unlock.fromClient(c, { cmd: 'unlockInfo' });
+      if (s0 && !s0.locked) return reply({ ok: true });
+      sendEv({ t: 'k.mm', dx: 1, dy: 0 });
+      sendEv({ t: 'k.kd', code: 'Space' }); sendEv({ t: 'k.ku', code: 'Space' });
+      await sleep(400);
+      sendEv({ t: 'k.kd', code: 'ControlLeft' }); sendEv({ t: 'k.kd', code: 'KeyA' }); sendEv({ t: 'k.ku', code: 'KeyA' }); sendEv({ t: 'k.ku', code: 'ControlLeft' });
+      sendEv({ t: 'k.kd', code: 'Backspace' }); sendEv({ t: 'k.ku', code: 'Backspace' });
+      await sleep(50);
+      for (const ch of pin) {
+        const k = keyOf(ch);
+        if (!k) continue;
+        if (k[1]) sendEv({ t: 'k.kd', code: 'ShiftLeft' });
+        sendEv({ t: 'k.kd', code: k[0] }); sendEv({ t: 'k.ku', code: k[0] });
+        if (k[1]) sendEv({ t: 'k.ku', code: 'ShiftLeft' });
+        await sleep(15);
+      }
+      await sleep(100);
+      sendEv({ t: 'k.kd', code: 'Enter' }); sendEv({ t: 'k.ku', code: 'Enter' });
+      const deadline = Date.now() + 3000;
+      let unlocked = false;
+      while (Date.now() < deadline && this.client === c) {
+        await sleep(200);
+        const st = await this.unlock.fromClient(c, { cmd: 'unlockInfo' });
+        if (st && !st.locked) { unlocked = true; break; }
+      }
+      if (unlocked) { this._pinLimit.ok('pin'); reply({ ok: true }); }
+      else { this._pinLimit.fail('pin'); reply({ ok: false, why: 'Incorrect PIN or lock screen not ready' }); }
+    } catch (e) {
+      reply({ ok: false, why: e.message || 'Unlock failed' });
+    } finally {
+      this._pinBusy = false;
     }
   }
 

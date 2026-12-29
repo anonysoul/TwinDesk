@@ -254,7 +254,7 @@ async function host() {
   link.send = (m) => toPhone.push(m);
   const enrolled = [];
   const u = unlockHost({
-    helper: { svc }, link, name: () => 'desk', phones: () => true, // Allow phones (off by default)
+    helper: { svc }, link, name: () => 'desk', phones: () => true, pinMode: false, // Allow phones (off by default)
     enroll: async (k) => { enrolled.push(k); keys = [...keys, { id: k.key, name: k.name, kind: k.kind }]; },
     remove: async (key) => { keys = keys.filter((k) => k.id !== key); },
   });
@@ -398,7 +398,7 @@ async function host() {
   const to3 = [];
   link3.current = { deviceId: 'phone1', name: 'Pixel', os: 'android', transport: 'ip', address: '192.168.1.20' };
   link3.send = (m) => to3.push(m);
-  const h3 = unlockHost({ helper: { svc: svc3 }, link: link3, name: () => 'desk', phones: () => true, on: () => on, enroll: async () => {} });
+  const h3 = unlockHost({ helper: { svc: svc3 }, link: link3, name: () => 'desk', phones: () => true, pinMode: false, on: () => on, enroll: async () => {} });
   link3.emit('welcome');
   link3.emit('unlock.hi', { t: 'unlock.hi', key: 'kid_alice1' });
   await tick();

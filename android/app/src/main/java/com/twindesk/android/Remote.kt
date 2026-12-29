@@ -248,6 +248,7 @@ class RemoteActivity : ComponentActivity() {
             core.version.collect {
                 core.remote.pushUnlock()
                 if (core.unlock.pending != null) core.unlock.prompt(this@RemoteActivity)
+                if (core.unlock.pinPromptHost.isNotEmpty()) core.unlock.promptPin(this@RemoteActivity)
             }
         }
     }

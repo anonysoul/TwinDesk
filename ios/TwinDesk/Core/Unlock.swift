@@ -11,10 +11,11 @@
 import CryptoKit
 import Foundation
 import LocalAuthentication
+import UIKit
 import UserNotifications
 
 final class Unlock: Feature {
-    struct State { let on, set, locked: Bool; let name, key, off: String }
+    struct State { let on, set, locked: Bool; let name, key, off, mode: String }
     struct Pending { let host, id: String; let enroll: Bool; let user, nonce, wrapped, wrap: String }
 
     private static let prefix = "twindesk-unlock-v1"
@@ -60,8 +61,42 @@ final class Unlock: Feature {
     var state: State? { states[hostId] }
     var connected: Bool { !hostId.isEmpty && core.connected } // and no state from it: not TwinDesk Professional there
     var canUnlockHost: Bool {
-        guard let s = state, on, s.on, s.set, s.locked, !s.key.isEmpty else { return false }
+        guard let s = state, s.on, s.locked else { return false }
+        if s.mode == "pin" { return true }
+        guard on, s.set, !s.key.isEmpty else { return false }
         return FileManager.default.fileExists(atPath: file(s.key, "sign").path)
+    }
+    private func savedPin(_ host: String) -> String { host.isEmpty ? "" : (UserDefaults.standard.string(forKey: "unlock.pin.\(host)") ?? "") }
+    private func savePin(_ pin: String, _ host: String) { if !host.isEmpty { UserDefaults.standard.set(pin, forKey: "unlock.pin.\(host)") } }
+    private func clearPin(_ host: String) { if !host.isEmpty { UserDefaults.standard.removeObject(forKey: "unlock.pin.\(host)") } }
+    func sendPin(_ pin: String, _ host: String? = nil) {
+        let h = host ?? hostId
+        guard !h.isEmpty, !pin.isEmpty else { return }
+        send(h, msg("unlock.pin", ["pin": pin]))
+    }
+    func promptPin(_ host: String) {
+        guard let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
+              var top = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else { return }
+        while let next = top.presentedViewController { top = next }
+        let ac = UIAlertController(title: tr("Unlock {name}", ["name": shown(host)]), message: tr("Enter your Windows PIN or password"), preferredStyle: .alert)
+        ac.addTextField { tf in
+            tf.placeholder = tr("PIN or password")
+            tf.isSecureTextEntry = true
+        }
+        ac.addAction(UIAlertAction(title: tr("Cancel"), style: .cancel))
+        ac.addAction(UIAlertAction(title: tr("Unlock & Remember"), style: .default) { [weak self] _ in
+            let pin = ac.textFields?.first?.text ?? ""
+            guard let self, !pin.isEmpty else { return }
+            self.savePin(pin, host)
+            self.sendPin(pin, host)
+        })
+        ac.addAction(UIAlertAction(title: tr("Unlock Once"), style: .default) { [weak self] _ in
+            let pin = ac.textFields?.first?.text ?? ""
+            guard let self, !pin.isEmpty else { return }
+            self.clearPin(host)
+            self.sendPin(pin, host)
+        })
+        top.present(ac, animated: true)
     }
     func stateOf(_ id: String) -> State? { states[id] }
 
@@ -109,13 +144,13 @@ final class Unlock: Feature {
         switch t {
         case "unlock.state":
             let was = states[host]
-            let s = State(on: m.bool("on"), set: m.bool("set"), locked: m.bool("locked"), name: m.str("name", max: 64), key: m.str("key", max: 64), off: m.str("off", max: 120))
+            let s = State(on: m.bool("on"), set: m.bool("set"), locked: m.bool("locked"), name: m.str("name", max: 64), key: m.str("key", max: 64), off: m.str("off", max: 120), mode: m.str("mode", max: 16))
             states[host] = s
-            if s.set, !s.key.isEmpty, !FileManager.default.fileExists(atPath: file(s.key, "sign").path) {
+            if s.mode != "pin", s.set, !s.key.isEmpty, !FileManager.default.fileExists(atPath: file(s.key, "sign").path) {
                 note = tr("Add this phone again on {name}: its key is gone (a new face or fingerprint?)", ["name": shown(host)])
             }
-            if host == hostId, on, s.on, s.set, s.locked, was?.locked != true, !core.inFront {
-                notify(tr("{name} is locked", ["name": shown(host)]), tr("Open TwinDesk to unlock it with Face ID or Touch ID"))
+            if host == hostId, (s.mode == "pin" || on), s.on, s.set, s.locked, was?.locked != true, !core.inFront {
+                notify(tr("{name} is locked", ["name": shown(host)]), tr("Open TwinDesk to unlock it"))
             }
         case "unlock.ask":
             let nonce = m.str("nonce", max: 80)
@@ -142,7 +177,12 @@ final class Unlock: Feature {
                 note = tr("{name} can now be unlocked from this phone. Key {fp}", ["name": shown(host), "fp": m.str("fp", max: 24)])
             } else { remove(key) }
         case "unlock.done":
-            note = m.bool("ok") ? tr("Unlocked {name}", ["name": shown(host)]) : tr("{name} wasn’t unlocked: {why}", ["name": shown(host), "why": tr(m.str("why", max: 120))])
+            let ok = m.bool("ok")
+            note = ok ? tr("Unlocked {name}", ["name": shown(host)]) : tr("{name} wasn’t unlocked: {why}", ["name": shown(host), "why": tr(m.str("why", max: 120))])
+            if !ok, states[host]?.mode == "pin", !savedPin(host).isEmpty {
+                clearPin(host)
+                DispatchQueue.main.async { self.promptPin(host) }
+            }
         case "unlock.end":
             if let p = pending, p.host == host, !p.enroll, p.nonce == m.str("nonce", max: 80) { pending = nil }
         case "unlock.forget":
@@ -159,9 +199,15 @@ final class Unlock: Feature {
         send(host, msg("unlock.no", ["nonce": nonce, "why": why]))
     }
 
-    // Unlock (Overview, or the mesh manager for another computer): a nonce comes back (unlock.ask) and the prompt follows.
+    // Unlock (Home, Remote, Viewer): PIN mode on Windows, biometric challenge on Linux.
     func want(_ host: String? = nil) {
         let h = host ?? hostId
+        if states[h]?.mode == "pin" {
+            let saved = savedPin(h)
+            if !saved.isEmpty { sendPin(saved, h) }
+            else { DispatchQueue.main.async { self.promptPin(h) } }
+            return
+        }
         let k = keyFor(h)
         guard on, !k.isEmpty else { return }
         send(h, msg("unlock.want", ["key": k]))

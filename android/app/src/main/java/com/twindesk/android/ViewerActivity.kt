@@ -164,8 +164,9 @@ private fun Viewer(core: Core, host: WebHost, started: Boolean, rail: MirrorRail
     val canUnlock = u.canUnlockHost()
     // The On-screen gamepad: a page of its own, made only while it shows, and the phone held sideways for it.
     val activity = LocalContext.current as android.app.Activity
-    LaunchedEffect(u.pending, v) {
+    LaunchedEffect(u.pending, u.pinPromptHost, v) {
         if (u.pending != null) u.prompt(activity)
+        if (u.pinPromptHost.isNotEmpty()) u.promptPin(activity)
     }
     val padSetting = core.remote.overScreen
     var padShown by remember { mutableStateOf(true) }

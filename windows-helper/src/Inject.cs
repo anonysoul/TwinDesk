@@ -530,6 +530,25 @@ namespace MacShare
                 case "k.wh": Wheel(Json.Num(ev, "dx", 0), Json.Num(ev, "dy", 0), Json.Str(ev, "mode", "line") == "pixel"); break;
                 case "k.kd": Key(Json.Str(ev, "code", null), true, (int)Json.Num(ev, "mods", -1)); break;
                 case "k.ku": Key(Json.Str(ev, "code", null), false); break;
+                case "k.text": Text(Json.Str(ev, "text", "")); break;
+            }
+        }
+
+        // Unicode text injection (e.g. PIN / password on Winlogon via Full KVM).
+        public void Text(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return;
+            foreach (char ch in s)
+            {
+                Win.INPUT[] inp = new Win.INPUT[2];
+                inp[0].type = Win.INPUT_KEYBOARD;
+                inp[0].u.ki.wScan = ch;
+                inp[0].u.ki.dwFlags = Win.KEYEVENTF_UNICODE;
+                inp[1].type = Win.INPUT_KEYBOARD;
+                inp[1].u.ki.wScan = ch;
+                inp[1].u.ki.dwFlags = Win.KEYEVENTF_UNICODE | Win.KEYEVENTF_KEYUP;
+                Win.SendInput(2, inp, Marshal.SizeOf(typeof(Win.INPUT)));
+                Thread.Sleep(15);
             }
         }
     }

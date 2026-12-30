@@ -23,3 +23,9 @@ test('saved pair values are still checked', () => {
   const out = normalize({ pairSync: { dev1: { values: { pace: 'wild', res: 999, syncPads: 'yes', ble: 1 } } } }).pairSync.dev1;
   assert.deepEqual(out.values, {});
 });
+
+test('unknown saved pair values are preserved', () => {
+  const values = { pace: 'smooth', lockTogether: true, autoLock: false, customSwitch: 'on' };
+  const out = normalize({ pairSync: { dev1: { values } } }).pairSync.dev1;
+  assert.deepEqual(out.values, values);
+});
